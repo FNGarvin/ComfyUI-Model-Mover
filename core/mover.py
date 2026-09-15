@@ -103,24 +103,49 @@ class Job:
 # --------------------------------------------------------------------------
 
 
-def _find_source_path(directory, category: str, relpath: str) -> Optional[str]:
+def _find_source_path(directory, category: str, relpath: str) -> Optional[tuple[str, str]]:
+    """Returns (source_path, source_root_dir) — source_root_dir is whichever
+    of the category's registered physical directories the file was actually
+    found under, so the caller can prefer that same subfolder name at the
+    destination (see _find_dest_path's prefer_dirname)."""
     native = os.path.normpath(relpath.replace("/", os.sep))
     for d in scanner.known_category_dirs_for_directory(directory).get(category, []):
         candidate = os.path.join(d, native)
         if os.path.isfile(candidate):
-            return candidate
+            return candidate, d
     return None
 
 
-def _find_dest_path(directory, category: str, relpath: str) -> tuple[str, bool]:
-    """Returns (dest_path, already_exists)."""
+def _find_dest_path(
+    directory, category: str, relpath: str, prefer_dirname: Optional[str] = None
+) -> tuple[str, bool]:
+    """Returns (dest_path, already_exists).
+
+    A category can have more than one registered physical directory — e.g.
+    ComfyUI registers "diffusion_models" as `[.../unet, .../diffusion_models]`
+    for legacy compat, with the old "unet" name listed FIRST. If the file
+    doesn't already exist anywhere in the destination, naively falling back
+    to dirs[0] would silently drop every new diffusion-model copy into
+    unet/ regardless of which physical folder it actually came from.
+    `prefer_dirname` (the basename of the source's own containing directory)
+    lets the caller keep new copies in the like-named subfolder when the
+    destination has one registered, falling back to dirs[0] only when there's
+    no name match."""
     native = os.path.normpath(relpath.replace("/", os.sep))
     dirs = scanner.known_category_dirs_for_directory(directory).get(category, [])
     for d in dirs:
         candidate = os.path.join(d, native)
         if os.path.isfile(candidate):
             return candidate, True
-    target_dir = dirs[0] if dirs else os.path.join(directory.base_path, category)
+
+    target_dir = None
+    if prefer_dirname:
+        for d in dirs:
+            if os.path.basename(os.path.normpath(d)) == prefer_dirname:
+                target_dir = d
+                break
+    if target_dir is None:
+        target_dir = dirs[0] if dirs else os.path.join(directory.base_path, category)
     return os.path.join(target_dir, native), False
 
 
@@ -144,9 +169,10 @@ def plan_items(specs: list[dict]) -> dict:
         if source_dir is None:
             raise PlanError(f"unknown source directory for {category}/{relpath}")
 
-        source_path = _find_source_path(source_dir, category, relpath)
-        if source_path is None:
+        found = _find_source_path(source_dir, category, relpath)
+        if found is None:
             raise PlanError(f"source file not found: {category}/{relpath} in {source_dir.label}")
+        source_path, source_root_dir = found
 
         try:
             st = os.lstat(source_path)
@@ -182,7 +208,10 @@ def plan_items(specs: list[dict]) -> dict:
         if source_dir.id == dest_dir.id:
             raise PlanError(f"source and destination are the same directory for {category}/{relpath}")
 
-        dest_path, exists = _find_dest_path(dest_dir, category, relpath)
+        dest_path, exists = _find_dest_path(
+            dest_dir, category, relpath,
+            prefer_dirname=os.path.basename(os.path.normpath(source_root_dir)),
+        )
         overwrite = bool(spec.get("overwrite", False))
         if exists and not overwrite:
             raise PlanError(

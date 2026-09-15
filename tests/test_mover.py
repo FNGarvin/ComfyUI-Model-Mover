@@ -97,6 +97,50 @@ def test_copy_leaves_source_in_place():
     assert os.path.exists(os.path.join(alt_dir, "model.safetensors"))
 
 
+def test_copy_prefers_source_subfolder_name_at_destination():
+    """diffusion_models is registered with legacy unet/ listed BEFORE
+    diffusion_models/ (matching ComfyUI's own folder_paths.py ordering) — a
+    naive dirs[0] fallback would drop every new copy into unet/ regardless
+    of which physical folder the source file actually came from."""
+    root = tempfile.mkdtemp(prefix="mm_test_")
+    _fake.base_path = root
+    _fake.models_dir = os.path.join(root, "models")
+    _fake.folder_names_and_paths = {}
+
+    default_unet = os.path.join(_fake.models_dir, "unet")
+    default_diffusion = os.path.join(_fake.models_dir, "diffusion_models")
+    os.makedirs(default_unet, exist_ok=True)
+    os.makedirs(default_diffusion, exist_ok=True)
+    _fake.folder_names_and_paths["diffusion_models"] = (
+        [default_unet, default_diffusion], {".safetensors"},
+    )
+
+    alt_base = os.path.join(root, "alt")
+    alt_unet = os.path.join(alt_base, "unet")
+    alt_diffusion = os.path.join(alt_base, "diffusion_models")
+    os.makedirs(alt_unet, exist_ok=True)
+    os.makedirs(alt_diffusion, exist_ok=True)
+    config_writer.add_directory(
+        alt_base, "Alt", {"diffusion_models": ["unet/", "diffusion_models/"]},
+    )
+    _fake.folder_names_and_paths["diffusion_models"][0].extend([alt_unet, alt_diffusion])
+
+    all_dirs = directories_module.discover_directories()
+    default_directory = next(s for s in all_dirs if not s.is_managed)
+    alt_directory = next(s for s in all_dirs if s.is_managed)
+
+    src = os.path.join(default_diffusion, "model.safetensors")
+    with open(src, "wb") as f:
+        f.write(os.urandom(1024))
+
+    plan = mover.plan_items([{
+        "category": "diffusion_models", "relpath": "model.safetensors",
+        "source_dir_id": default_directory.id, "dest_dir_id": alt_directory.id,
+        "mode": "copy",
+    }])
+    assert plan["items"][0]["dest_path"] == os.path.join(alt_diffusion, "model.safetensors")
+
+
 def test_create_job_runs_on_complete_after_job_finishes():
     default_directory, alt_directory, default_dir, _alt_dir = _make_two_directories()
     src = os.path.join(default_dir, "model.safetensors")
